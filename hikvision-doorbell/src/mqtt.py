@@ -195,10 +195,9 @@ DEVICE_TRIGGERS_DEFINITIONS_EVENT: dict[VideoInterComEventType, DeviceTriggerMet
 
 class MQTTHandler(EventHandler):
     name = 'MQTT'
-    _sensors: dict[Doorbell, dict[str, Discoverable[Any]]] = {}
-    """Keep references to the Discoverable entities created for each doorbell, indexed by their name"""
 
-    def __init__(self, config: AppConfig.MQTT, doorbells: Registry) -> None:
+    def __init__(self, config: AppConfig.MQTT, doorbells: Registry,
+                 sip_call_states: dict[str, str] | None = None) -> None:
         super().__init__()
         logger.info("Setting up event handler: {}", self.name)
 
@@ -210,17 +209,25 @@ class MQTTHandler(EventHandler):
         self._call_states: dict[Doorbell, str] = {}
         self._call_state_versions: dict[Doorbell, int] = {}
         self._snapshot_tasks: dict[Doorbell, asyncio.Task] = {}
+        self._sensors: dict[Doorbell, dict[str, Discoverable[Any]]] = {}
+        self._configured_doorbells: set[Doorbell] = set()
+        self._sip_call_states = sip_call_states if sip_call_states is not None else {}
         
         # Save the MQTT config, needed when a doorbell that was offline is set up later
         self._mqtt_config = config
+        self.add_doorbells(doorbells)
+
+    def add_doorbells(self, doorbells: Registry) -> None:
         # Create the sensors for each doorbell:
         for doorbell in doorbells.values():
+            if doorbell in self._configured_doorbells:
+                continue
 
             logger.debug("Setting up entities for {}", doorbell._config.name)
             # Create an empty dict to hold the sensors
             self._sensors[doorbell] = {}
             doorbell_name = doorbell._config.name
-            mqtt_settings = get_mqtt_settings(config, doorbell)
+            mqtt_settings = get_mqtt_settings(self._mqtt_config, doorbell)
             # Get the device information using ISAPI
             device = extract_device_info(doorbell)
 
@@ -241,14 +248,18 @@ class MQTTHandler(EventHandler):
 
             settings = Settings(mqtt=mqtt_settings, entity=call_sensor_info, manual_availability=True)
             call_sensor = Sensor(settings)
-            call_sensor.set_state("idle")
+            sip_source = self.uses_sip_call_state(doorbell)
+            initial_state = self._sip_call_states[doorbell._config.ip] if sip_source else 'idle'
+            call_sensor.set_state(initial_state)
+            if sip_source:
+                self._call_states[doorbell] = initial_state
             call_sensor.set_availability(True)
             _register_reconnect_handler(call_sensor)
             self._sensors[doorbell]['call'] = call_sensor
 
             # If polling is defined, create a loop to update the call state periodically
 
-            if not doorbell._config.call_state_poll is None:
+            if not sip_source and doorbell._config.call_state_poll is not None:
 
                 call_state_poll_sec = doorbell._config.call_state_poll
 
@@ -346,6 +357,19 @@ class MQTTHandler(EventHandler):
                     _register_reconnect_handler(com_switch)
                     self._sensors[doorbell][f'com_{com_id}'] = com_switch
 
+            self._configured_doorbells.add(doorbell)
+
+    def uses_sip_call_state(self, doorbell: Doorbell) -> bool:
+        return bool(self._sip_call_states) and doorbell._config.ip in self._sip_call_states
+
+    def set_sip_call_state(self, ip: str, state: str) -> None:
+        if ip not in self._sip_call_states or self._sip_call_states[ip] == state:
+            return
+        self._sip_call_states[ip] = state
+        for doorbell in self._configured_doorbells:
+            if doorbell._config.ip == ip:
+                self._set_call_state(doorbell, state)
+
     def _set_call_state(self, doorbell: Doorbell, state: str) -> int:
         """Keep public state values and take one opt-in snapshot per ring edge."""
         previous = self._call_states.get(doorbell)
@@ -363,7 +387,7 @@ class MQTTHandler(EventHandler):
         return self._call_state_versions.get(doorbell, 0)
 
     async def _publish_call_snapshot(self, doorbell: Doorbell):
-        """Shared snapshot path for a new SDK or polled incoming call."""
+        """Shared snapshot path for an incoming call."""
         try:
             from mqtt_input import get_mqtt_input
             snapshot_path = doorbell.take_snapshot()
@@ -672,6 +696,8 @@ class MQTTHandler(EventHandler):
                     'device_number': dev_number,   
                 }
                 call_sensor.set_attributes(attributes)
+                if self.uses_sip_call_state(doorbell):
+                    return
                 state_version = self._set_call_state(doorbell, 'ringing')
 
                 # After 60 seconds, put the sensor back to idle
@@ -682,6 +708,8 @@ class MQTTHandler(EventHandler):
                     logger.info("Updating doorbell sensor back to 'idle' after 60 seconds")
                     self._set_call_state(doorbell, 'idle')
             case VideoInterComAlarmType.DISMISS_INCOMING_CALL:
+                if self.uses_sip_call_state(doorbell):
+                    return
                 logger.info("Call dismissed, updating sensor")
                 logger.debug("Doorbell updating sensor {}", call_sensor)
                 self._set_call_state(doorbell, 'dismissed')

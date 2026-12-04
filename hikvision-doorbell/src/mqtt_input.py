@@ -723,11 +723,11 @@ class MQTTInput():
                 if call_state:
                     if mqtt_handler and doorbell in mqtt_handler._sensors:
                         call_sensor = mqtt_handler._sensors[doorbell].get('call')
-                        if call_sensor:
+                        if call_sensor and not mqtt_handler.uses_sip_call_state(doorbell):
                             # Update the sensor state
                             call_sensor.set_state(call_state)
                             logger.info("Updated call sensor state to: {}", call_state)
-                        else:
+                        elif not call_sensor:
                             logger.debug("Call sensor not found in mqtt_handler._sensors")
                     else:
                         logger.debug("MQTT handler not available or doorbell not in sensors")
@@ -745,7 +745,8 @@ class MQTTInput():
             call_status_button.set_attributes(attributes)
             
             # Also update the call sensor to error state if available
-            if mqtt_handler and doorbell in mqtt_handler._sensors:
+            if (mqtt_handler and doorbell in mqtt_handler._sensors
+                    and not mqtt_handler.uses_sip_call_state(doorbell)):
                 call_sensor = mqtt_handler._sensors[doorbell].get('call')
                 if call_sensor:
                     call_sensor.set_state("error")

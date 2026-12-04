@@ -1,0 +1,9 @@
+services:
+  doorbell:
+    image: ${HIKVISION_IMAGE:-hikvision-intercom-interface:3.0.35-sip.1}
+    network_mode: host
+    restart: unless-stopped
+    stdin_open: true
+    tty: true
+    volumes:
+      - ${HIKVISION_CONFIG_DIR:-./hikvision-doorbell/data}:/data

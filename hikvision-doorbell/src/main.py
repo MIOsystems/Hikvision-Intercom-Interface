@@ -1,5 +1,4 @@
 import asyncio
-from logging import config
 import signal
 import os
 import json
@@ -13,6 +12,7 @@ from mqtt import MQTTHandler
 from mqtt_input import MQTTInput
 from config import mqtt_config_from_supervisor
 from sdk.utils import SDKConfig, SDKError, loadSDK, setupSDK, shutdownSDK
+from sip import SipGateway
 from loguru import logger
 
 from input import InputReader
@@ -33,14 +33,7 @@ async def retry_connection(index, doorbell_config, sdk, doorbell_registry, mqtt_
 
             if mqtt_handler:
                 logger.info(f"Refreshing MQTT discovery for {doorbell_config.name}")
-                # This triggers the discovery/online message in HA
-                if hasattr(mqtt_handler, '_call_sensor_tasks'):
-                    for task in mqtt_handler._call_sensor_tasks.values():
-                        task.cancel()
-                    mqtt_handler._call_sensor_tasks.clear()
-
-                mqtt_handler.__init__(mqtt_handler._mqtt_config, doorbell_registry)
-
+                mqtt_handler.add_doorbells(doorbell_registry)
                 from mqtt_input import MQTTInput
                 MQTTInput(mqtt_handler._mqtt_config, doorbell_registry)
 
@@ -164,6 +157,65 @@ async def main():
     # Remove the default handler installed by loguru (it redirects to stderr)
     logger.remove()
     logger.add(sys.stdout, colorize=True, level=config.system.log_level.value)
+
+    loop = asyncio.get_running_loop()
+    task = asyncio.current_task()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(sig, task.cancel)
+
+    gateway = None
+    sip_call_states: dict[str, str] = {}
+    mqtt_inst = None
+
+    def set_mqtt_handler(handler):
+        nonlocal mqtt_inst
+        mqtt_inst = handler
+
+    def on_sip_state(ip, state):
+        # This callback runs on the application's event loop, after the UDP response.
+        if mqtt_inst is not None:
+            mqtt_inst.set_sip_call_state(ip, state)
+        elif ip in sip_call_states:
+            sip_call_states[ip] = state
+
+    try:
+        if config.sip.enabled:
+            peers = config.sip_peer_ips()
+            try:
+                gateway = SipGateway(
+                    str(config.sip.bind_address), config.sip.port, peers,
+                    lambda ip, state: loop.call_soon_threadsafe(on_sip_state, ip, state),
+                    config.sip.debug,
+                )
+            except OSError as error:
+                logger.error('SIP gateway could not bind to {}:{}: {}. Using existing Call State sources.',
+                             config.sip.bind_address, config.sip.port, error)
+            else:
+                if config.sip.call_state:
+                    sip_call_states.update({doorbell.ip: 'idle' for doorbell in config.doorbells
+                                            if doorbell.ip in peers})
+
+        # Keep SIP signaling available while SDK/MQTT initialization is retried.
+        while True:
+            try:
+                await run_services(config, sip_call_states, set_mqtt_handler)
+                break
+            except OSError as error:
+                logger.error("MQTT/Network error: {}. Retrying in 30 seconds...", error)
+                await asyncio.sleep(30)
+            except Exception as error:
+                logger.error("Unexpected error: {}. Restarting in 15 seconds...", error)
+                await asyncio.sleep(15)
+    except asyncio.CancelledError:
+        logger.info("Shutting down")
+    finally:
+        if gateway is not None:
+            gateway.close()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            loop.remove_signal_handler(sig)
+
+
+async def run_services(config, sip_call_states, set_mqtt_handler):
     logger.debug('Importing Hikvision SDK')
 
     # Setup the SDK
@@ -173,7 +225,29 @@ async def main():
         "log_level": config.system.sdk_log_level,
         "log_dir": "./SDKLogs"
     }
-    setupSDK(sdk, sdk_config)
+    retry_tasks = []
+    mqtt_inst = None
+
+    def register_mqtt(handler):
+        nonlocal mqtt_inst
+        mqtt_inst = handler
+        set_mqtt_handler(handler)
+
+    try:
+        setupSDK(sdk, sdk_config)
+        await listen(config, sdk, sip_call_states, register_mqtt, retry_tasks)
+    finally:
+        set_mqtt_handler(None)
+        if mqtt_inst is not None:
+            retry_tasks.extend(mqtt_inst._call_sensor_tasks.values())
+            retry_tasks.extend(mqtt_inst._snapshot_tasks.values())
+        for task in retry_tasks:
+            task.cancel()
+        await asyncio.gather(*retry_tasks, return_exceptions=True)
+        shutdownSDK(sdk)
+
+
+async def listen(config, sdk, sip_call_states, register_mqtt, retry_tasks):
 
     doorbell_registry = Registry()
     failed_indices = []
@@ -207,7 +281,8 @@ async def main():
     # If MQTT configuration is defined, register its event handler and its input manager
     mqtt_inst = None
     if config.mqtt:
-        mqtt_inst = MQTTHandler(config.mqtt, doorbell_registry)
+        mqtt_inst = MQTTHandler(config.mqtt, doorbell_registry, sip_call_states)
+        register_mqtt(mqtt_inst)
         event_manager.register_handler(mqtt_inst)
         # Create the MQTT input to manage commands coming from HA
         _ = MQTTInput(config.mqtt, doorbell_registry)
@@ -222,7 +297,8 @@ async def main():
         doorbell.setup_alarm()
     '''
     for index in failed_indices:
-        asyncio.create_task(retry_connection(index, config.doorbells[index], sdk, doorbell_registry, mqtt_inst))
+        retry_tasks.append(asyncio.create_task(
+            retry_connection(index, config.doorbells[index], sdk, doorbell_registry, mqtt_inst)))
 
         # Arm the ones that are online
     for index, doorbell in list(doorbell_registry.items()):
@@ -232,43 +308,12 @@ async def main():
             logger.error(f"Failed to arm doorbell {index}: {e}")
             del doorbell_registry[index]
             # Also start retry if arming fails
-            asyncio.create_task(retry_connection(index, config.doorbells[index], sdk, doorbell_registry, mqtt_inst))
+            retry_tasks.append(asyncio.create_task(
+                retry_connection(index, config.doorbells[index], sdk, doorbell_registry, mqtt_inst)))
 
     # Create reader to receive commands from STDIN
     input_reader = InputReader(doorbell_registry)
-
-    input_task = asyncio.create_task(input_reader.loop_forever(), name="Input reader")
-
-    # Register signal callback for graceful shutdown on CTRL+C or docker stopping the container
-    asyncio.get_event_loop().add_signal_handler(signal.SIGINT, signal_handler, input_task)
-    asyncio.get_event_loop().add_signal_handler(signal.SIGTERM, signal_handler, input_task)
-
-    # Wait indefinitely (until we receive EOF or SIGINT and the task is cancelled)
-    try:
-        await input_task
-    except asyncio.CancelledError:
-        # The task has been cancelled by the signal handler
-        pass
-
-    logger.info("Shutting down")
-    shutdownSDK(sdk)
-
-
-def signal_handler(task: asyncio.Task):
-    logger.debug("Received SIGINT, terminating task")
-    task.cancel()
-
-async def main_loop():
-    while True:
-        try:
-            await main()
-            break 
-        except (OSError, ConnectionRefusedError) as e:
-            logger.error(f"MQTT/Network error: {e}. Retrying in 30 seconds...")
-            await asyncio.sleep(30)
-        except Exception as e:
-            logger.error(f"Unexpected error: {e}. Restarting in 15 seconds...")
-            await asyncio.sleep(15)
+    await input_reader.loop_forever()
 
 if __name__ == "__main__":
-    asyncio.run(main_loop())
+    asyncio.run(main())

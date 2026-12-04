@@ -1,8 +1,9 @@
 from enum import Enum
+from ipaddress import IPv4Address
 import os
 from typing import Any, Optional
 from goodconf import GoodConf
-from pydantic import Field, BaseModel, AnyHttpUrl, field_validator, ConfigDict
+from pydantic import Field, BaseModel, AnyHttpUrl, field_validator, model_validator, ConfigDict
 import requests
 from sdk.utils import SDKLogLevel
 from loguru import logger
@@ -134,11 +135,42 @@ class AppConfig(GoodConf):
                 raise ValueError(f"Supported log levels: {list(value.name for value in SDKLogLevel)}")
             return level
 
+    class SIP(BaseModel):
+        enabled: bool = False
+        bind_address: IPv4Address = IPv4Address('0.0.0.0')
+        port: int = Field(default=5060, ge=1, le=65535)
+        allowed_ips: list[IPv4Address] = Field(default_factory=list)
+        call_state: bool = False
+        debug: bool = False
+
     doorbells: list[Doorbell] = Field(default_factory=list, description="List of doorbells to connect to")
     home_assistant: Optional[HomeAssistant] = None 
     # Use a factory function to automatically load the MQTT configuration using the supervisor API, if MQTT is available
     mqtt: Optional[MQTT] = None
     system: System
+    sip: SIP = Field(default_factory=SIP)
+
+    def sip_peer_ips(self) -> set[str]:
+        if self.sip.allowed_ips:
+            return {str(ip) for ip in self.sip.allowed_ips}
+
+        addresses = set()
+        for doorbell in self.doorbells:
+            try:
+                addresses.add(str(IPv4Address(doorbell.ip)))
+            except ValueError:
+                continue  # Existing SDK configurations may use names or IPv6.
+        return addresses
+
+    @model_validator(mode='after')
+    def validate_sip_sources(self):
+        if self.sip.enabled:
+            addresses = self.sip_peer_ips()
+            if not addresses:
+                raise ValueError('SIP requires an allowed IPv4 address or a doorbell IPv4 address')
+            if self.sip.call_state and not any(doorbell.ip in addresses for doorbell in self.doorbells):
+                raise ValueError('SIP Call State requires a configured doorbell with an allowed IPv4 address')
+        return self
 
     @field_validator('mqtt', mode='before')
     @classmethod
